@@ -31,6 +31,7 @@ public class DAMXClient : IDisposable
     // Cache of available features
     private HashSet<string> _availableFeatures = new();
 
+    private bool _connectFailureLogged;
     private bool _disposed;
     private Socket _socket;
 
@@ -87,6 +88,7 @@ public class DAMXClient : IDisposable
 
             await _socket.ConnectAsync(endpoint);
             IsConnected = true;
+            _connectFailureLogged = false;
 
             // Get available features upon connection
             await RefreshAvailableFeaturesAsync();
@@ -95,7 +97,9 @@ public class DAMXClient : IDisposable
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"Failed to connect to daemon: {ex.Message}");
+            // Logged once, the window tries again every few seconds
+            if (!_connectFailureLogged) Console.WriteLine($"Failed to connect to daemon: {ex.Message}");
+            _connectFailureLogged = true;
             IsConnected = false;
             return false;
         }

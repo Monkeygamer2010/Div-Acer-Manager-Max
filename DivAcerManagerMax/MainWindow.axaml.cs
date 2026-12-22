@@ -11,6 +11,7 @@ using Avalonia.Interactivity;
 using Avalonia.Markup.Xaml;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using MsBox.Avalonia;
 
 namespace DivAcerManagerMax;
@@ -26,6 +27,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private const string DefaultBackLogoColor = "#FFFFFF";
     private const int DirectionLeftToRight = 1;
     private const int DirectionRightToLeft = 2;
+    private const int RefreshIntervalMs = 2000;
     private const string AppDataFolderName = "DivAcerManagerMax";
     private const string KeyboardZonePresetFileName = "keyboard-zone-colors.conf";
     private const string KeyboardLightingEffectPresetFileName = "keyboard-lighting-effect.conf";
@@ -68,10 +70,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private int _gpuFanSpeed = 70;
     private TextBlock _gpuFanTextBlock;
     private TextBlock _guiVersionTextBlock;
+    private bool _hasUnappliedFanSpeed;
+    private bool _isApplyingSettings;
     private bool _isCalibrating;
     private bool _isConnected;
     private bool _isManualFanControl;
+    private bool _isRefreshing;
     private bool _isSettingFanSpeed;
+    private bool _isSettingProfile;
     private int _keyboardBrightness = 100;
     private Slider _keyBrightnessSlider;
     private TextBlock _keyBrightnessText;
@@ -92,6 +98,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private PowerSourceDetection _powerDetection;
     private ToggleSwitch _powerToggleSwitch;
     private RadioButton _quietProfileButton;
+    private readonly DispatcherTimer _refreshTimer;
     private RadioButton _rightToLeftRadioButton;
     private Button _setManualSpeedButton;
     public DAMXSettings _settings;
@@ -112,6 +119,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         DataContext = this;
         _client = new DAMXClient();
         Loaded += MainWindow_Loaded;
+
+        // Show changes made by other programs
+        _refreshTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(RefreshIntervalMs)
+        };
+        _refreshTimer.Tick += RefreshTimer_Tick;
+        _refreshTimer.Start();
     }
 
     public bool IsCalibrating
@@ -367,7 +382,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
              (_quietProfileButton?.IsChecked == true && !_quietProfileButton.IsVisible) ||
              (_performanceProfileButton?.IsChecked == true && !_performanceProfileButton.IsVisible) ||
              (_turboProfileButton?.IsChecked == true && !_turboProfileButton.IsVisible)))
-            _balancedProfileButton.IsChecked = true;
+        {
+            SetWithoutSending(() => _balancedProfileButton.IsChecked = true);
+            SelectProfile("balanced");
+        }
     }
 
     public async void InitializeAsync()
@@ -409,6 +427,46 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _settings = new DAMXSettings();
             ApplySettingsToUI();
         }
+    }
+
+    private async void RefreshTimer_Tick(object? sender, EventArgs e)
+    {
+        if (!_isConnected || _settings == null || _isRefreshing || !IsVisible ||
+            WindowState == WindowState.Minimized) return;
+
+        _isRefreshing = true;
+        try
+        {
+            var settings = await _client.GetAllSettingsAsync();
+            var shownProfile = _settings.ThermalProfile;
+            _settings = settings;
+
+            // The daemon may still report the old profile for a moment after a new one was chosen here
+            if (!_isSettingProfile &&
+                (_settings.ThermalProfile.Current != shownProfile.Current ||
+                 _settings.ThermalProfile.Available.Count != shownProfile.Available.Count))
+                UpdateProfileButtons();
+
+            ApplyFanSettingsToUI();
+        }
+        catch
+        {
+            // Daemon not reachable: keep what is shown and try again at the next tick.
+        }
+        finally
+        {
+            _isRefreshing = false;
+        }
+    }
+
+    /// <summary>
+    ///     Changes a control without its handler sending the value back to the daemon
+    /// </summary>
+    private void SetWithoutSending(Action change)
+    {
+        _isApplyingSettings = true;
+        change();
+        _isApplyingSettings = false;
     }
 
     private void UpdateProfileButtons()
@@ -463,10 +521,15 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             var currentProfileKey = _settings.ThermalProfile.Current.ToLower();
             if (profileConfigs.TryGetValue(currentProfileKey, out var config) && config.button?.IsEnabled == true)
             {
-                config.button.IsChecked = true;
+                SetWithoutSending(() => config.button.IsChecked = true);
                 if (_thermalProfileInfoText != null)
                     _thermalProfileInfoText.Text = config.description;
             }
+
+            // Quiet leaves only Auto, as when it is chosen here
+            var canSetFans = currentProfileKey != "quiet" || AppState.DevMode;
+            SetEnabled(_manualFanSpeedRadioButton, canSetFans);
+            SetEnabled(_maxFanSpeedRadioButton, canSetFans);
         }
     }
 
@@ -487,7 +550,28 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         SetCheckBox(_lcdOverrideCheckBox, IsEnabledSetting(_settings.LcdOverride));
 
         if (_usbChargingComboBox != null)
-            _usbChargingComboBox.SelectedIndex = GetUsbChargingIndex(_settings.UsbCharging);
+            SetWithoutSending(() =>
+                _usbChargingComboBox.SelectedIndex = GetUsbChargingIndex(_settings.UsbCharging));
+
+        ApplyFanSettingsToUI();
+        ApplyKeyboardSettings();
+        ApplyBackLogoSettingsToUI();
+
+        SetText(_keyBrightnessText, $"{_keyboardBrightness}%");
+        SetText(_lightSpeedTextBlock, _lightingSpeed.ToString());
+        SetText(_daemonVersionText, $"v{_settings.Version}");
+        SetText(_driverVersionText, $"v{_settings.DriverVersion}");
+        SetText(_laptopTypeText, _settings.LaptopType);
+        SetText(_supportedFeaturesTextBlock, string.Join(", ", _settings.AvailableFeatures));
+        SetText(_modelNameText, GetLinuxLaptopModel());
+
+        UpdateUIElementVisibility();
+    }
+
+    private void ApplyFanSettingsToUI()
+    {
+        // Keep a speed or mode the user has chosen but not applied yet
+        if (_hasUnappliedFanSpeed) return;
 
         var cpuSpeed = ApplyFanSpeed(_settings.FanSpeed?.Cpu, ref _cpuFanSpeed, _cpuFanSlider, _cpuFanTextBlock);
         var gpuSpeed = ApplyFanSpeed(_settings.FanSpeed?.Gpu, ref _gpuFanSpeed, _gpuFanSlider, _gpuFanTextBlock);
@@ -507,18 +591,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (_manualFanSpeedRadioButton != null)
             _manualFanSpeedRadioButton.IsChecked = isManualMode;
 
-        ApplyKeyboardSettings();
-        ApplyBackLogoSettingsToUI();
-
-        SetText(_keyBrightnessText, $"{_keyboardBrightness}%");
-        SetText(_lightSpeedTextBlock, _lightingSpeed.ToString());
-        SetText(_daemonVersionText, $"v{_settings.Version}");
-        SetText(_driverVersionText, $"v{_settings.DriverVersion}");
-        SetText(_laptopTypeText, _settings.LaptopType);
-        SetText(_supportedFeaturesTextBlock, string.Join(", ", _settings.AvailableFeatures));
-        SetText(_modelNameText, GetLinuxLaptopModel());
-
-        UpdateUIElementVisibility();
+        // The sliders were moved here, not by the user
+        _hasUnappliedFanSpeed = false;
     }
 
     private static bool IsEnabledSetting(string? value)
@@ -755,9 +829,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
 
 
-    private async void ProfileButton_Checked(object sender, RoutedEventArgs e)
+    private void ProfileButton_Checked(object sender, RoutedEventArgs e)
     {
-        if (!_isConnected || sender is not RadioButton button || button.IsChecked != true) return;
+        if (_isApplyingSettings || sender is not RadioButton button || button.IsChecked != true) return;
 
         var profile = button.Name switch
         {
@@ -769,11 +843,19 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _ => "balanced"
         };
 
+        SelectProfile(profile);
+    }
+
+    private async void SelectProfile(string profile)
+    {
+        if (!_isConnected) return;
+
+        _isSettingProfile = true;
         await _client.SetThermalProfileAsync(profile);
 
         if (profile == "quiet")
         {
-            await _client.SetFanSpeedAsync(0, 0);
+            await SetFanSpeedAsync(0, 0);
             _isManualFanControl = false;
             if (!AppState.DevMode)
             {
@@ -802,11 +884,29 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
 
         await Task.Delay(1000);
+        _isSettingProfile = false;
         await LoadSettingsAsync();
+    }
+
+    /// <summary>
+    ///     Sends the fan speeds; afterwards the window follows the daemon again
+    /// </summary>
+    private async Task SetFanSpeedAsync(int cpu, int gpu)
+    {
+        var (cpuSlider, gpuSlider) = (_cpuFanSpeed, _gpuFanSpeed);
+
+        // An answer read before this command must not undo the choice
+        _hasUnappliedFanSpeed = true;
+        await _client.SetFanSpeedAsync(cpu, gpu);
+
+        // Still unapplied if a slider was moved in the meantime
+        _hasUnappliedFanSpeed = _cpuFanSpeed != cpuSlider || _gpuFanSpeed != gpuSlider;
     }
 
     private void ManualFanControlRadioBox_Click(object sender, RoutedEventArgs e)
     {
+        // Sends nothing until the speeds are applied
+        if (!_isManualFanControl) _hasUnappliedFanSpeed = true;
         _isManualFanControl = true;
         if (_manualFanSpeedRadioButton != null) _manualFanSpeedRadioButton.IsChecked = true;
         if (_autoFanSpeedRadioButton != null) _autoFanSpeedRadioButton.IsChecked = false;
@@ -817,6 +917,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (e.Property == Slider.ValueProperty)
         {
             _cpuFanSpeed = Convert.ToInt32(e.NewValue);
+            _hasUnappliedFanSpeed = true;
             if (_cpuFanTextBlock != null)
                 _cpuFanTextBlock.Text = _cpuFanSpeed == 0 ? "Auto" : $"{_cpuFanSpeed}%";
         }
@@ -827,6 +928,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (e.Property == Slider.ValueProperty)
         {
             _gpuFanSpeed = Convert.ToInt32(e.NewValue);
+            _hasUnappliedFanSpeed = true;
             if (_gpuFanTextBlock != null)
                 _gpuFanTextBlock.Text = _gpuFanSpeed == 0 ? "Auto" : $"{_gpuFanSpeed}%";
         }
@@ -844,7 +946,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         try
         {
-            await _client.SetFanSpeedAsync(_cpuFanSpeed, _gpuFanSpeed);
+            await SetFanSpeedAsync(_cpuFanSpeed, _gpuFanSpeed);
         }
         catch (Exception ex)
         {
@@ -866,7 +968,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         if (_isConnected)
         {
-            await _client.SetFanSpeedAsync(0, 0);
+            await SetFanSpeedAsync(0, 0);
             _isManualFanControl = false;
             if (_manualFanSpeedRadioButton != null) _manualFanSpeedRadioButton.IsChecked = false;
             await LoadSettingsAsync();
@@ -894,7 +996,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (_gpuFanTextBlock != null)
             _gpuFanTextBlock.Text = "100%";
 
-        await _client.SetFanSpeedAsync(100, 100);
+        await SetFanSpeedAsync(100, 100);
     }
 
     private async void StartCalibrationButton_Click(object sender, RoutedEventArgs e)
@@ -1112,7 +1214,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private async void UsbChargingComboBox_OnSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (_isConnected && _usbChargingComboBox != null)
+        if (_isConnected && !_isApplyingSettings && _usbChargingComboBox != null)
         {
             var level = _usbChargingComboBox.SelectedIndex switch
             {
